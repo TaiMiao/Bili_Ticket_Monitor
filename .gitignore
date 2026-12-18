@@ -7,3 +7,6 @@ metadata.txt
 *.bak
 aili_ticket_monitor.py
 启动草稿.bat
+打包exe.bat
+bili_ticket_monitor.spec
+metadata.yaml
