@@ -197,12 +197,15 @@ class ApiError(RuntimeError):
     """接口返回了非预期的内容。"""
 
 
-_SPACE_RE = re.compile(r"[ \t\u00a0\u3000]+")
+_SPACE_RE = re.compile(r"\s+")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def clean_text(value: object, *, limit: int = 120) -> str:
-    """把接口里的字符串收拾干净：全角/不换行空格归一，连续空白压成一个。"""
-    text = _SPACE_RE.sub(" ", str(value if value is not None else "")).strip()
+    """归一空白并移除控制字符，避免接口文本破坏终端布局。"""
+    text = str(value if value is not None else "")
+    text = _SPACE_RE.sub(" ", text)
+    text = _CONTROL_RE.sub("", text).strip()
     return text[:limit]
 
 
@@ -228,7 +231,9 @@ def parse_tickets(payload: object) -> tuple[str, list[Ticket]]:
     if payload.get("success") is False or code not in (0, None):
         raise ApiError(f"接口返回错误 code={code} message={payload.get('message')}")
 
-    data = payload.get("data") or {}
+    data = payload.get("data")
+    if data is None:
+        data = {}
     if not isinstance(data, dict):
         raise ApiError("接口 data 字段格式异常")
 
@@ -288,9 +293,13 @@ class TicketBoard:
 
     def seed(self, tickets: Sequence[Ticket]) -> None:
         self._confirmed = {ticket.key: ticket for ticket in tickets}
+        self.reset_pending()
+        self.ready = True
+
+    def reset_pending(self) -> None:
+        """无有效票种数据时打断连续确认，保留已确认状态。"""
         self._pending.clear()
         self._missing.clear()
-        self.ready = True
 
     def update(self, tickets: Sequence[Ticket]) -> list[Change]:
         """喂入一次观测结果，返回本次「确认成立」的变动。"""
@@ -298,6 +307,11 @@ class TicketBoard:
         if not self.ready:
             self.seed(tickets)
             return []
+
+        # 缺失的一轮会打断连续观测，避免旧候选状态在重新出现时直接通过确认。
+        for key in list(self._pending):
+            if key not in current:
+                del self._pending[key]
 
         changes: list[Change] = []
         for key, ticket in current.items():
@@ -461,7 +475,9 @@ def setup_logging(settings: "Settings") -> logging.Logger:
     logger = logging.getLogger("bili_ticket_monitor")
     logger.setLevel(logging.INFO)
     logger.propagate = False
-    logger.handlers.clear()
+    for old_handler in list(logger.handlers):
+        logger.removeHandler(old_handler)
+        old_handler.close()
     if not settings.log_enabled:
         logger.addHandler(logging.NullHandler())
         return logger
@@ -573,6 +589,8 @@ class Monitor:
             status_forcelist=(500, 502, 503, 504),
             allowed_methods=frozenset({"GET"}),
             raise_on_status=False,
+            # urllib3 默认也会因 Retry-After 重试 429，必须显式关闭此隐式路径。
+            respect_retry_after_header=False,
         )
         adapter = requests.adapters.HTTPAdapter(max_retries=retry)
         session.mount("https://", adapter)
@@ -585,15 +603,19 @@ class Monitor:
             headers=Config.HEADERS,
             timeout=self.settings.timeout,
         )
-        response.raise_for_status()
         try:
-            return response.json()
-        except ValueError as exc:
-            raise ApiError(f"响应不是合法 JSON（HTTP {response.status_code}）") from exc
+            response.raise_for_status()
+            try:
+                return response.json()
+            except ValueError as exc:
+                raise ApiError(f"响应不是合法 JSON（HTTP {response.status_code}）") from exc
+        finally:
+            response.close()
+
     def run(self) -> None:
         session = self._build_session()
-        self.logger.info(f"[Ticket {self.settings.ticket_id}] 程序启动")
         try:
+            self.logger.info(f"[Ticket {self.settings.ticket_id}] 程序启动")
             while not self.stop.is_set():
                 self.polls += 1
                 self._poll(session)
@@ -605,8 +627,10 @@ class Monitor:
                 if self.stop.wait(self._delay()):
                     break
         finally:
-            self.console.end_line()
-            session.close()
+            try:
+                self.console.end_line()
+            finally:
+                session.close()
 
     def _poll(self, session: requests.Session) -> None:
         try:
@@ -638,7 +662,8 @@ class Monitor:
         self.event_name = name
 
         if not tickets:
-            # 空列表可能只是接口暂时没返回，不据此判定「移除」，也不重置状态
+            # 空列表可能只是临时缺数据，保留确认状态，但重新开始连续观测计数。
+            self.board.reset_pending()
             self.warning = "接口未返回票种列表"
             self.tickets = []
             return
